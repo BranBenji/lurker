@@ -7,7 +7,11 @@
 import { isChannelTarget, stripChannelPrefix, dccChatPeer } from '../../../shared/channels.js';
 
 interface BufferEntry {
+  // The buffer's handle (buffers store).
+  key: string;
   target: string;
+  // The server's id; absent until the client has learned it.
+  id?: number;
 }
 
 interface Network {
@@ -15,12 +19,14 @@ interface Network {
 }
 
 interface PinsStore {
-  forNetwork(networkId: string | number): string[] | null | undefined;
+  // Buffer ids, in pin order.
+  forNetwork(networkId: string | number): number[] | null | undefined;
 }
 
 interface BuffersStore {
   forNetwork(networkId: string | number): BufferEntry[];
   byKey(key: string): { unread: number } | null | undefined;
+  findByTarget(networkId: string | number, target: string): { key: string } | null | undefined;
 }
 
 // FRIENDS and FAVORITES are two kind-filtered views of the one global favorites list.
@@ -32,8 +38,8 @@ export interface FavoritesOrder {
     id: number;
     buffers: Array<{ networkId: string | number; target: string }>;
   }>;
-  // Buffer keys (`${networkId}::${target}`) of every favorite and categorised
-  // buffer; their network groups leave these out.
+  // The handles of every favorite and categorised buffer; their network
+  // groups leave these out.
   excludeKeys: Set<string>;
 }
 
@@ -57,7 +63,7 @@ export function categoryIdOfGroup(groupId: string | number): number | null {
 interface BufferOrderEntry {
   networkId: string | number;
   target: string;
-  // `${networkId}::${target}`
+  // The buffer's handle: what networks.activeKey and buffers.byKey take.
   key: string;
   // The networkId, or a section's group id for a favorite or categorised buffer.
   groupId: string | number;
@@ -84,16 +90,19 @@ export function flattenBufferOrder({
   pins,
   favorites,
 }: BufferOrderArgs): BufferOrderEntry[] {
-  const out: BufferOrderEntry[] = [];
+  const listed: Array<Omit<BufferOrderEntry, 'key'> & { key: string | null }> = [];
+  const out = { push: (entry: (typeof listed)[number]) => listed.push(entry) };
+  // A row is a buffer the client holds; a name with none is left out.
+  const keyOf = (networkId: string | number, target: string): string | null =>
+    buffers.findByTarget(networkId, target)?.key ?? null;
   const exclude = favorites?.excludeKeys;
-  const isExcluded = (networkId: string | number, target: string): boolean =>
-    !!exclude && exclude.has(`${networkId}::${target}`);
+  const isExcluded = (b: BufferEntry): boolean => !!exclude && exclude.has(b.key);
 
   for (const dm of favorites?.friends || []) {
     out.push({
       networkId: dm.networkId,
       target: dm.target,
-      key: `${dm.networkId}::${dm.target}`,
+      key: keyOf(dm.networkId, dm.target),
       groupId: FRIENDS_GROUP_ID,
     });
   }
@@ -101,7 +110,7 @@ export function flattenBufferOrder({
     out.push({
       networkId: ch.networkId,
       target: ch.target,
-      key: `${ch.networkId}::${ch.target}`,
+      key: keyOf(ch.networkId, ch.target),
       groupId: FAVORITES_GROUP_ID,
     });
   }
@@ -110,7 +119,7 @@ export function flattenBufferOrder({
       out.push({
         networkId: row.networkId,
         target: row.target,
-        key: `${row.networkId}::${row.target}`,
+        key: keyOf(row.networkId, row.target),
         groupId: categoryGroupId(category.id),
       });
     }
@@ -121,25 +130,32 @@ export function flattenBufferOrder({
     out.push({
       networkId: net.id,
       target: serverTarget,
-      key: `${net.id}::${serverTarget}`,
+      key: keyOf(net.id, serverTarget),
       groupId: net.id,
     });
 
-    const pinnedTargets = pins.forNetwork(net.id) || [];
-    const pinnedSet = new Set(pinnedTargets);
+    const pinnedIds = pins.forNetwork(net.id) || [];
+    const pinnedSet = new Set(pinnedIds);
     const all = buffers.forNetwork(net.id);
-    const byTarget = new Map<string, BufferEntry>();
-    for (const b of all) byTarget.set(b.target, b);
+    const byId = new Map<number, BufferEntry>();
+    for (const b of all) if (b.id != null) byId.set(b.id, b);
 
-    for (const t of pinnedTargets) {
-      if (byTarget.has(t) && !isExcluded(net.id, t))
-        out.push({ networkId: net.id, target: t, key: `${net.id}::${t}`, groupId: net.id });
+    // A pin with no open buffer (the pin persists on the server) is left out.
+    for (const id of pinnedIds) {
+      const b = byId.get(id);
+      if (b && !isExcluded(b))
+        out.push({
+          networkId: net.id,
+          target: b.target,
+          key: b.key,
+          groupId: net.id,
+        });
     }
 
     const unpinned = all
       .filter(
         (b) =>
-          !isServerTarget(b.target) && !pinnedSet.has(b.target) && !isExcluded(net.id, b.target),
+          !isServerTarget(b.target) && !(b.id != null && pinnedSet.has(b.id)) && !isExcluded(b),
       )
       .toSorted((a, b) => {
         const oa = bufferOrder(a.target);
@@ -151,11 +167,11 @@ export function flattenBufferOrder({
       out.push({
         networkId: net.id,
         target: b.target,
-        key: `${net.id}::${b.target}`,
+        key: b.key,
         groupId: net.id,
       });
   }
-  return out;
+  return listed.filter((entry): entry is BufferOrderEntry => entry.key != null);
 }
 
 // Server pseudo-buffers count: network-level notices land there.

@@ -401,7 +401,7 @@ import draggable from 'vuedraggable';
 import { listEditMode, isTouchPress, touchSeen } from '../../lib/listEditMode.js';
 import BufferRow from './BufferRow.vue';
 import { useNetworksStore, type Network } from '../../stores/networks.js';
-import { useBuffersStore, type Buffer } from '../../stores/buffers.js';
+import { keyFor, useBuffersStore, type Buffer } from '../../stores/buffers.js';
 import { SYSTEM_KEY } from '../../lib/virtualBuffers.js';
 import { connected as lurkerConnected } from '../../composables/useSocket.js';
 import { usePinsStore } from '../../stores/pins.js';
@@ -528,7 +528,7 @@ function serverTarget(networkId: number): string {
 }
 
 function serverBuf(networkId: number): Buffer | null {
-  return buffers.byKey(`${networkId}::${serverTarget(networkId)}`);
+  return buffers.findByTarget(networkId, serverTarget(networkId));
 }
 
 function serverUnread(networkId: number): number {
@@ -555,7 +555,7 @@ const filedKeys = computed<Set<string>>((prev) => {
   return prev && prev.size === next.size && [...next].every((k) => prev.has(k)) ? prev : next;
 });
 function isFavoriteBuf(b: Buffer): boolean {
-  return b.networkId != null && filedKeys.value.has(`${b.networkId}::${b.target}`);
+  return filedKeys.value.has(b.key);
 }
 
 // "Hide Muted Channels" (#1034). Only asked of unpinned, unfavorited rows.
@@ -613,7 +613,9 @@ const placedUnpinnedByNet = computed(() => {
   for (const net of networks.networks) {
     const pinnedSet = new Set(pins.forNetwork(net.id));
     const rows = (buffersByNet.value.get(net.id) ?? [])
-      .filter((b) => !isServerBuffer(b) && !pinnedSet.has(b.target) && !isFavoriteBuf(b))
+      .filter(
+        (b) => !isServerBuffer(b) && !(b.id != null && pinnedSet.has(b.id)) && !isFavoriteBuf(b),
+      )
       .map((buf) => ({ buf, order: bufferOrder(buf), key: sortKey(buf.target) }))
       .toSorted((a, b) => a.order - b.order || a.key.localeCompare(b.key))
       .map((r) => r.buf);
@@ -673,11 +675,13 @@ function netHeadCount(networkId: number): number {
 function syncPinned(): void {
   if (dragging.value) return;
   for (const net of networks.networks) {
-    const targets = pins.forNetwork(net.id);
-    const bufByTarget = new Map<string, Buffer>();
-    for (const b of buffersByNet.value.get(net.id) ?? []) bufByTarget.set(b.target, b);
-    const list = targets
-      .map((t) => bufByTarget.get(t))
+    const bufById = new Map<number, Buffer>();
+    for (const b of buffersByNet.value.get(net.id) ?? []) {
+      if (b.id != null) bufById.set(b.id, b);
+    }
+    const list = pins
+      .forNetwork(net.id)
+      .map((id) => bufById.get(id))
       .filter((b): b is Buffer => !!b && !isFavoriteBuf(b));
     if (!pinnedBufsByNet[net.id]) {
       pinnedBufsByNet[net.id] = list;
@@ -712,7 +716,7 @@ function onPinDragEnd(networkId: number): void {
   const list = pinnedBufsByNet[networkId] || [];
   pins.reorder(
     networkId,
-    list.map((b) => b.target),
+    list.map((b) => b.id).filter((id): id is number => id != null),
   );
   catchUpAfterDrag('pins');
 }
@@ -795,7 +799,7 @@ function toRows(entries: FavoriteEntry[]): FavoriteRow[] {
     return buf
       ? [
           {
-            key: `${e.networkId}::${buf.target}`,
+            key: buf.key,
             bufferId: e.bufferId,
             networkId: e.networkId,
             networkName: networks.networkById(e.networkId)?.name || `net:${e.networkId}`,
@@ -1028,7 +1032,8 @@ function select(networkId: number, target: string): void {
 }
 
 function isActive(networkId: number, target: string): boolean {
-  return networks.activeKey === `${networkId}::${target}`;
+  const key = keyFor(networkId, target);
+  return key != null && networks.activeKey === key;
 }
 
 function stateClass(networkId: number): string {

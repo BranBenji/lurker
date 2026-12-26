@@ -13,6 +13,7 @@ import { useNetworksStore } from '../stores/networks.js';
 import { useBuffersStore } from '../stores/buffers.js';
 import { useRecentBuffersStore } from '../stores/recentBuffers.js';
 import QuickSwitcher from './QuickSwitcher.vue';
+import { announceBuffersOnTouch, announced } from '../test-utils/announceBuffers.js';
 
 let mounted: VueWrapper[] = [];
 
@@ -25,6 +26,8 @@ function seedStores() {
   ] as never;
   networks.states = { 1: { nick: 'me' }, 2: { nick: 'me' } } as never;
   const seed: [number, string][] = [
+    [1, ':server:1'],
+    [2, ':server:2'],
     [1, '#senpai'],
     [1, '#soju'],
     [2, '#libreoffice'],
@@ -32,13 +35,14 @@ function seedStores() {
   ];
   for (const [networkId, target] of seed) {
     buffers.buffers[`${networkId}::${target}`] = {
+      key: `${networkId}::${target}`,
       networkId,
       target,
       members: [],
       messages: [],
     } as never;
   }
-  networks.activeKey = '2::#debian';
+  networks.activeKey = announced(2, '#debian').key;
 }
 
 async function type(text: string) {
@@ -53,6 +57,7 @@ async function type(text: string) {
 describe('QuickSwitcher query matches network names', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    announceBuffersOnTouch();
     seedStores();
   });
 
@@ -79,15 +84,15 @@ describe('QuickSwitcher query matches network names', () => {
     // sort to row 0 and Enter would land where you already are.
     const networks = useNetworksStore();
     const recent = useRecentBuffersStore();
-    recent.record('1::#soju');
-    recent.record('1::#senpai');
-    networks.activeKey = '1::#senpai';
+    recent.record(useBuffersStore().findByTarget(1, '#soju')!.key);
+    recent.record(useBuffersStore().findByTarget(1, '#senpai')!.key);
+    networks.activeKey = announced(1, '#senpai').key;
 
     expect(await type('libera')).toEqual(['libera/#soju', 'libera/[server]']);
   });
 
   it('still finds the buffer you are in by its own name', async () => {
-    useNetworksStore().activeKey = '1::#senpai';
+    useNetworksStore().activeKey = announced(1, '#senpai').key;
     expect(await type('sen')).toEqual(['libera/#senpai']);
   });
 
@@ -117,6 +122,7 @@ describe('QuickSwitcher selection', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia());
+    announceBuffersOnTouch();
     seedStores();
     activated = [];
     useBuffersStore().activate = ((networkId: number, target: string) => {
@@ -145,8 +151,8 @@ describe('QuickSwitcher selection', () => {
     const recent = useRecentBuffersStore();
     recent.landOn(':system:');
     recent.record(':system:');
-    recent.record('2::#debian');
-    useBuffersStore().buffers['1::#soju'].unread = 2;
+    recent.record(useBuffersStore().findByTarget(2, '#debian')!.key);
+    useBuffersStore().findByTarget(1, '#soju')!.unread = 2;
     const { wrapper } = await open('');
     expect(wrapper.findAll('li.row .target').map((n) => n.text())).toEqual([
       '#soju',
@@ -162,9 +168,9 @@ describe('QuickSwitcher selection', () => {
     const recent = useRecentBuffersStore();
     recent.landOn(':system:');
     recent.record(':system:');
-    recent.record('1::#soju');
+    recent.record(useBuffersStore().findByTarget(1, '#soju')!.key);
     recent.record(':system:');
-    recent.record('2::#debian');
+    recent.record(useBuffersStore().findByTarget(2, '#debian')!.key);
     const { wrapper } = await open('');
     expect(selectedRow(wrapper)).toBe('[system]');
   });
@@ -182,7 +188,7 @@ describe('QuickSwitcher selection', () => {
     await input.trigger('keydown', { key: 'ArrowDown' });
     expect(selectedRow(wrapper)).toBe('#senpai');
 
-    (useBuffersStore().buffers['1::#soju'] as { unread: number }).unread = 3;
+    (useBuffersStore().findByTarget(1, '#soju')! as { unread: number }).unread = 3;
     await wrapper.vm.$nextTick();
     expect(wrapper.findAll('li.row .target').map((n) => n.text())).toEqual([
       '#libreoffice',
@@ -201,7 +207,7 @@ describe('QuickSwitcher selection', () => {
     for (let i = 0; i < 3; i++) await input.trigger('keydown', { key: 'ArrowDown' });
     expect(selectedRow(wrapper)).toBe('#soju');
 
-    delete useBuffersStore().buffers['1::#soju'];
+    delete useBuffersStore().buffers[useBuffersStore().findByTarget(1, '#soju')!.key];
     await wrapper.vm.$nextTick();
 
     expect(selectedRow(wrapper)).toBe('#senpai');
@@ -212,7 +218,7 @@ describe('QuickSwitcher selection', () => {
     const { wrapper, input } = await open('');
     expect(selectedRow(wrapper)).toBe('[server]');
 
-    (useBuffersStore().buffers['1::#soju'] as { unread: number }).unread = 3;
+    (useBuffersStore().findByTarget(1, '#soju')! as { unread: number }).unread = 3;
     await wrapper.vm.$nextTick();
 
     expect(selectedRow(wrapper)).toBe('#soju');
@@ -238,7 +244,7 @@ describe('QuickSwitcher selection', () => {
     await wrapper.vm.$nextTick();
 
     const scroll = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
-    (useBuffersStore().buffers['1::#soju'] as { unread: number }).unread = 3;
+    (useBuffersStore().findByTarget(1, '#soju')! as { unread: number }).unread = 3;
     await wrapper.vm.$nextTick();
     await wrapper.vm.$nextTick();
 

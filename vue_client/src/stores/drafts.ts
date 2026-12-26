@@ -7,19 +7,24 @@ import { socketSendWithAck } from '../composables/useSocket.js';
 import type { PendingReply } from './replies.js';
 import type { DraftReply } from '../../../shared/replies.js';
 import { useReplyQuote } from '../composables/useReplyQuote.js';
+import { bufferKeyForId, keyFor, keyOfId, useBuffersStore } from './buffers.js';
 
 const FLUSH_DEBOUNCE_MS = 500;
 
-function key(networkId: number | string, target: string) {
-  return `${networkId}::${target}`;
+// A draft is held under its buffer's key (buffers store): the server's id for
+// it. A frame from the server gives the id; the composer names the buffer it is
+// in. Null for a name no buffer is held for: there is nothing to draft into.
+function key(networkId: number | string, target: string, bufferId?: number | null): string | null {
+  if (typeof bufferId === 'number') return bufferKeyForId(bufferId) ?? keyOfId(bufferId);
+  return keyFor(networkId, target);
 }
 
-// Split on the first `::`: a channel name may hold `::` itself.
-function splitKey(k: string): { networkId: number; target: string } | null {
-  const at = k.indexOf('::');
-  const networkId = Number(k.slice(0, at));
-  if (at <= 0 || !Number.isInteger(networkId)) return null;
-  return { networkId, target: k.slice(at + 2) };
+// The name to send a draft under: the buffer's as it is now, or for a buffer
+// not open here the one the draft arrived with.
+function refFor(k: string): BufferRef | null {
+  const buf = useBuffersStore().byKey(k);
+  if (buf?.networkId != null) return { networkId: buf.networkId, target: buf.target };
+  return pending.get(k) ?? unconfirmed.get(k) ?? null;
 }
 
 // What the server stores of a pending reply; it resolves nick and excerpt itself.
@@ -102,18 +107,21 @@ function guardFor(k: string): { base?: number; age: number } {
 
 export const useDraftStore = defineStore('drafts', {
   state: () => ({
-    // `${networkId}::${target}` -> body. Sparse: an unused buffer has no entry.
+    // Buffer handle -> body. Sparse: an unused buffer has no entry.
     drafts: {} as Record<string, string>,
     // The pending reply, same keys. Part of the draft: it syncs and flushes
     // with the text, so a restored `alice: ` keeps its reply.
     replies: {} as Record<string, PendingReply>,
   }),
   getters: {
-    forBuffer: (state) => (networkId: number | string, target: string) =>
-      state.drafts[key(networkId, target)] || '',
+    forBuffer: (state) => (networkId: number | string, target: string) => {
+      const k = key(networkId, target);
+      return (k && state.drafts[k]) || '';
+    },
     // A reply with nothing typed yet (on your own line, in a DM) is a draft too.
     hasDraft: (state) => (networkId: number | string, target: string) => {
       const k = key(networkId, target);
+      if (!k) return false;
       const body = state.drafts[k];
       return (typeof body === 'string' && body.length > 0) || !!state.replies[k];
     },
@@ -141,7 +149,8 @@ export const useDraftStore = defineStore('drafts', {
       if (Array.isArray(list)) {
         for (const d of list) {
           if (!d) continue;
-          const k = key(d.networkId, d.target);
+          const k = key(d.networkId, d.target, d.bufferId);
+          if (!k) continue;
           if (pending.has(k) || unconfirmed.has(k) || k === composingKey) {
             keep(k);
             keepRev(k);
@@ -171,9 +180,9 @@ export const useDraftStore = defineStore('drafts', {
       // A buffer with a debounce running goes when that fires.
       for (const [k, ref] of unconfirmed) pending.set(k, ref);
       unconfirmed.clear();
-      for (const [k, ref] of pending) {
+      for (const k of pending.keys()) {
         if (flushTimers.has(k) || k === composingKey) continue;
-        this.flushBuffer(ref.networkId, ref.target);
+        this.sendKey(k);
       }
     },
     // Fan-out from another tab or device.
@@ -184,8 +193,10 @@ export const useDraftStore = defineStore('drafts', {
       body: string,
       reply?: DraftReply | null,
       rev?: number,
+      bufferId?: number | null,
     ) {
-      const k = key(networkId, target);
+      const k = key(networkId, target, bufferId);
+      if (!k) return;
       // A remote update would repaint the composing textarea and destroy the
       // in-flight word.
       if (k === composingKey) return;
@@ -213,32 +224,33 @@ export const useDraftStore = defineStore('drafts', {
     // The reply is part of the draft: it flushes with it and holds off remote
     // updates as typing does.
     setReplyForKey(k: string, reply: PendingReply | null) {
-      const parts = splitKey(k);
-      if (!parts) return;
+      const ref = refFor(k);
+      if (!ref) return;
       if (reply) this.replies[k] = reply;
       else if (this.replies[k]) delete this.replies[k];
       else return;
       touch(k);
-      pending.set(k, parts);
-      this.scheduleFlush(parts.networkId, parts.target);
+      pending.set(k, ref);
+      this.scheduleFlush(k);
     },
     setLocal(networkId: number | string, target: string, body: string) {
       const k = key(networkId, target);
+      if (!k) return;
       const text = typeof body === 'string' ? body : '';
       if (text.length > 0) this.drafts[k] = text;
       else delete this.drafts[k];
       touch(k);
       pending.set(k, { networkId, target });
-      this.scheduleFlush(networkId, target);
+      this.scheduleFlush(k);
     },
     flushBuffer(networkId: number | string, target: string) {
       const k = key(networkId, target);
-      if (!pending.has(k)) return;
-      this.sendForBuffer(networkId, target);
+      if (!k || !pending.has(k)) return;
+      this.sendKey(k);
     },
-    // The server clears its row on close-buffer, so no flush is needed.
-    drop(networkId: number | string, target: string) {
-      const k = key(networkId, target);
+    // Lifecycle hook (lib/bufferLifecycle.ts). The server clears its row on
+    // close-buffer, so no flush is needed.
+    dropBuffer(k: string) {
       delete this.drafts[k];
       delete this.replies[k];
       this.clearTimer(k);
@@ -251,63 +263,19 @@ export const useDraftStore = defineStore('drafts', {
       typedAt.delete(k);
       if (composingKey === k) composingKey = null;
     },
-    // Lifecycle hooks (lib/bufferLifecycle.ts).
-    dropBuffer(networkId: number | string | null, target: string) {
-      if (networkId == null) return;
-      this.drop(networkId, target);
-    },
-    rekeyBuffer(networkId: number | string | null, from: string, to: string) {
-      if (networkId == null) return;
-      const fromKey = key(networkId, from);
-      const toKey = key(networkId, to);
-      // Destination wins on a merge collision: any local draft state there
-      // drops the source's, mirroring the server's merge.
-      const destHasState =
-        this.drafts[toKey] != null ||
-        this.replies[toKey] != null ||
-        pending.has(toKey) ||
-        unconfirmed.has(toKey) ||
-        flushTimers.has(toKey);
-      const fromTimer = flushTimers.get(fromKey);
-      if (fromTimer) {
-        // The old timeout's closure captured the old name.
-        clearTimeout(fromTimer);
-        flushTimers.delete(fromKey);
-      }
-      const fromUnconfirmed = unconfirmed.has(fromKey);
-      const fromRev = baseRev.get(fromKey);
-      const fromTyped = typedAt.get(fromKey);
-      unconfirmed.delete(fromKey);
-      inFlight.delete(fromKey);
-      touch(fromKey);
-      baseRev.delete(fromKey);
-      typedAt.delete(fromKey);
-      if (destHasState) {
-        delete this.drafts[fromKey];
-        delete this.replies[fromKey];
-        pending.delete(fromKey);
-        return;
-      }
-      // Same buffer under a new name: same revision.
-      if (fromRev !== undefined) baseRev.set(toKey, fromRev);
-      if (this.drafts[fromKey] != null) {
-        this.drafts[toKey] = this.drafts[fromKey];
-        delete this.drafts[fromKey];
-      }
-      if (this.replies[fromKey] != null) {
-        this.replies[toKey] = this.replies[fromKey];
-        delete this.replies[fromKey];
-      }
-      // The server may hold the text under neither name (a flush in flight
-      // named the old one), so the moved draft goes again under the new.
-      if (pending.has(fromKey) || fromUnconfirmed) {
-        pending.delete(fromKey);
-        touch(toKey);
-        pending.set(toKey, { networkId, target: to });
-        // Moved, not retyped.
-        if (fromTyped !== undefined) typedAt.set(toKey, fromTyped);
-        this.scheduleFlush(networkId, to);
-      }
+    // Lifecycle hook. The server may hold the text under neither name (a flush
+    // in flight named the old one), so an unsaved draft goes again.
+    renameBuffer(k: string) {
+      const held = pending.has(k) || unconfirmed.has(k);
+      // Its answer is about the old name: it settles nothing.
+      inFlight.delete(k);
+      const ref = held ? refFor(k) : null;
+      if (!ref) return;
+      unconfirmed.delete(k);
+      // Moved, not retyped: the typing time stays.
+      version.set(k, (version.get(k) ?? 0) + 1);
+      pending.set(k, ref);
+      this.scheduleFlush(k);
     },
     // Tab close: one POST for every unflushed buffer, since a WS send may be in
     // teardown. Nothing is marked saved: a beacon isn't answered, and a page
@@ -322,8 +290,10 @@ export const useDraftStore = defineStore('drafts', {
         base?: number;
         age: number;
       }[] = [];
-      for (const [k, ref] of [...pending, ...unconfirmed]) {
-        // As sendForBuffer: never with a FiSH key in it.
+      for (const k of new Set([...pending.keys(), ...unconfirmed.keys()])) {
+        const ref = refFor(k);
+        if (!ref) continue;
+        // As sendKey: never with a FiSH key in it.
         const body = withoutFishKey(this.drafts[k] || '');
         drafts.push({
           networkId: ref.networkId,
@@ -365,18 +335,16 @@ export const useDraftStore = defineStore('drafts', {
       if (composingKey == null) return;
       const k = composingKey;
       composingKey = null;
-      const ref = pending.get(k);
-      if (ref) this.scheduleFlush(ref.networkId, ref.target);
+      if (pending.has(k)) this.scheduleFlush(k);
     },
-    scheduleFlush(networkId: number | string, target: string) {
-      const k = key(networkId, target);
+    scheduleFlush(k: string) {
       this.clearTimer(k);
       // Deferred mid-composition: raw preedit must not be stored as the draft.
       // endComposition re-arms it; `pending` stays set meanwhile.
       if (k === composingKey) return;
       const id = setTimeout(() => {
         flushTimers.delete(k);
-        this.sendForBuffer(networkId, target);
+        this.sendKey(k);
       }, FLUSH_DEBOUNCE_MS);
       flushTimers.set(k, id);
     },
@@ -387,9 +355,13 @@ export const useDraftStore = defineStore('drafts', {
         flushTimers.delete(k);
       }
     },
-    sendForBuffer(networkId: number | string, target: string) {
-      const k = key(networkId, target);
+    // The name and id are read here, not when the flush was scheduled: the
+    // buffer may have been renamed since.
+    sendKey(k: string) {
       this.clearTimer(k);
+      const ref = refFor(k);
+      if (!ref) return;
+      const { networkId, target } = ref;
       // One flush at a time per buffer: the next must carry the revision this
       // one's answer brings, or the server would weigh it by typing time as if
       // another device wrote it. The answer sends what was typed meanwhile.
@@ -398,10 +370,11 @@ export const useDraftStore = defineStore('drafts', {
       const body = withoutFishKey(this.drafts[k] || '');
       const reply = replyRef(this.replies[k]);
       const sent = version.get(k) ?? 0;
+      const bufferId = useBuffersStore().byKey(k)?.id;
       const ack = socketSendWithAck(
         body.length > 0 || reply
-          ? { type: 'draft-set', networkId, target, body, reply, ...guardFor(k) }
-          : { type: 'draft-clear', networkId, target, ...guardFor(k) },
+          ? { type: 'draft-set', networkId, target, bufferId, body, reply, ...guardFor(k) }
+          : { type: 'draft-clear', networkId, target, bufferId, ...guardFor(k) },
       );
       // No socket: the buffer stays pending, and goes behind the next snapshot.
       if (!ack) return;
@@ -419,9 +392,7 @@ export const useDraftStore = defineStore('drafts', {
           // This answer is about older text. The change goes now, unless its
           // debounce is running or the socket is gone.
           const gone = !result.ok && result.error === 'disconnected';
-          if (!gone && !flushTimers.has(k) && k !== composingKey) {
-            this.sendForBuffer(networkId, target);
-          }
+          if (!gone && !flushTimers.has(k) && k !== composingKey) this.sendKey(k);
           return;
         }
         // The socket closed under it: stays pending, as with no socket.

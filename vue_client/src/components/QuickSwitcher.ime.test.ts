@@ -12,6 +12,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { useNetworksStore } from '../stores/networks.js';
 import { useBuffersStore } from '../stores/buffers.js';
 import QuickSwitcher from './QuickSwitcher.vue';
+import { announceBuffersOnTouch, announced } from '../test-utils/announceBuffers.js';
 
 const CHANNELS = ['#apple', '#mango', '#zebra'];
 
@@ -20,10 +21,16 @@ function seedStores() {
   const buffers = useBuffersStore();
   networks.networks = [{ id: 1, name: 'testnet' }] as never;
   networks.states = { 1: { nick: 'me' } } as never;
-  for (const target of CHANNELS) {
-    buffers.buffers[`1::${target}`] = { networkId: 1, target, members: [], messages: [] } as never;
+  for (const target of [...CHANNELS, ':server:1']) {
+    buffers.buffers[`1::${target}`] = {
+      key: `1::${target}`,
+      networkId: 1,
+      target,
+      members: [],
+      messages: [],
+    } as never;
   }
-  networks.activeKey = '1::#apple';
+  networks.activeKey = announced(1, '#apple').key;
   buffersActivated = [];
   buffers.activate = ((networkId: number, target: string) => {
     buffersActivated.push(`${networkId}::${target}`);
@@ -64,6 +71,7 @@ function labels(wrapper: VueWrapper) {
 describe('QuickSwitcher filter under IME composition', () => {
   beforeEach(() => {
     setActivePinia(createPinia());
+    announceBuffersOnTouch();
     seedStores();
   });
 

@@ -16,7 +16,7 @@ export function resetNamesAsked(): void {
   namesAsked.clear();
 }
 import { seenEventCursor } from '../lib/seenEventCursor.js';
-import { SYSTEM_KEY } from '../lib/virtualBuffers.js';
+import { SYSTEM_KEY, VIRTUAL_BUFFERS } from '../lib/virtualBuffers.js';
 import { setUnreadDividerShown, unreadDividerShown } from '../lib/unreadDivider.js';
 import { historyCountBy } from '../lib/historyPaging.js';
 import { readerPlace } from '../lib/readerPlace.js';
@@ -47,7 +47,8 @@ function capSpeakers(speakers: Record<string, SpeakerEntry>, ...keep: string[]):
 
 const TYPING_DURATIONS: Record<string, number> = { active: 6000, paused: 30000 };
 
-const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+// Buffer handle → lowercased nick → expiry timer.
+const typingTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
 
 // Pending joins (#260): the buffer is activated only once the server confirms with channel-joined.
 // The timeout covers a server that drops the JOIN with no numeric.
@@ -64,16 +65,41 @@ function joinKey(networkId: number | string, channel: string) {
 // `buffer-opened` and a stale entry would claim another device's open.
 const pendingOpens = new Map<string, ReturnType<typeof setTimeout>>();
 const PENDING_OPEN_TIMEOUT = 10000;
-
-// bufferId → storage key. A frame with a known bufferId resolves to its buffer even when the
-// name disagrees (a rename raced the frame).
-const keyById = new Map<number, string>();
-
-export function bufferKeyForId(bufferId: number): string | undefined {
-  return keyById.get(bufferId);
+function awaitOpen(networkId: number | string, target: string): string {
+  const key = joinKey(networkId, target);
+  const existing = pendingOpens.get(key);
+  if (existing) clearTimeout(existing);
+  pendingOpens.set(
+    key,
+    setTimeout(() => pendingOpens.delete(key), PENDING_OPEN_TIMEOUT),
+  );
+  return key;
 }
 
-/** The server id for (networkId, target), if known. Send sites attach it; JSON.stringify drops an undefined one. */
+// A buffer is a row on the server, and its integer id is how it is named here too: `Buffer.key`,
+// the key it is stored under and what networks.activeKey and the navHistory/recentBuffers trails
+// hold, is that id as a string. So a buffer exists here only once a server frame has given its
+// id (ensureBuffer), and a rename changes nothing but its name. The one exception is app-scoped
+// (networkId == null, #355): the system buffer is here from the start under its bare sentinel,
+// and learns its id from its first frame.
+export function keyOfId(bufferId: number): string {
+  return String(bufferId);
+}
+
+function bufferOfId(buffers: Record<string, Buffer>, bufferId: number): Buffer | null {
+  const buf = buffers[keyOfId(bufferId)];
+  if (buf) return buf;
+  for (const k of Object.keys(VIRTUAL_BUFFERS)) if (buffers[k]?.id === bufferId) return buffers[k];
+  return null;
+}
+
+/** The key of the buffer with this server id, if it is held. */
+export function bufferKeyForId(bufferId: number): string | undefined {
+  return bufferOfId(useBuffersStore().buffers, bufferId)?.key;
+}
+
+/** The server id for (networkId, target), if a buffer is held for it. Send sites attach it;
+ *  JSON.stringify drops an undefined one. */
 export function idFor(networkId: number | string | null, target: string): number | undefined {
   const store = useBuffersStore();
   const k = resolveExistingKey(store.buffers, networkId, target);
@@ -88,12 +114,14 @@ function nextHistoryToken() {
   return historyTokenCounter;
 }
 
-// App-scoped buffers (networkId == null, #355) are keyed by their bare `:sentinel:` target, so
-// `${networkId}::${target}` parsers skip them. Also the format of networks.activeKey and of the
-// navHistory/recentBuffers trails.
-export function bufferKey(networkId: number | string | null, target: string) {
-  return networkId == null ? target : `${networkId}::${target}`;
+/** The key of the buffer a name means, or null if none is held. */
+export function keyFor(networkId: number | string | null, target: string): string | null {
+  return resolveExistingKey(useBuffersStore().buffers, networkId, target);
 }
+
+// Exact spelling → key, so the common lookup is not a scan. Never trusted: a hit is checked
+// against the buffer (resolveExistingKey), so an entry left by a rename or a close is harmless.
+const keyByName = new Map<number, Map<string, string>>();
 
 // The key of an open buffer for (networkId, target), folding case: servers send divergent
 // casing (#289, #327). The ':'-sentinels are fixed keys, never folded.
@@ -102,31 +130,48 @@ function resolveExistingKey(
   networkId: number | string | null,
   target: string,
 ): string | null {
-  const exact = bufferKey(networkId, target);
-  if (buffers[exact]) return exact;
-  if (target.startsWith(':')) return null;
+  if (networkId == null) return buffers[target] ? target : null;
   const nid = Number(networkId);
+  let names = keyByName.get(nid);
+  const cached = names?.get(target);
+  if (cached !== undefined) {
+    const hit = buffers[cached];
+    if (hit && hit.networkId === nid && hit.target === target) return cached;
+  }
+  if (!names) keyByName.set(nid, (names = new Map()));
+  const remember = (k: string) => {
+    names.set(target, k);
+    return k;
+  };
+  // The ':'-sentinels (`:server:<id>`) match exactly only.
+  if (target.startsWith(':')) {
+    for (const [k, b] of Object.entries(buffers)) {
+      if (b.networkId === nid && b.target === target) return remember(k);
+    }
+    return null;
+  }
   // By the network's casemapping (#1425), as the server folds the registry:
   // `#foo[bar]` and `#foo{bar}` are one channel under rfc1459.
   const fold = folderFor(nid);
   const folded = fold(target);
   for (const [k, b] of Object.entries(buffers)) {
-    if (b.networkId === nid && fold(b.target) === folded) return k;
+    if (b.networkId === nid && fold(b.target) === folded) return remember(k);
   }
   return null;
 }
 
-function typingKey(networkId: number | string | null, target: string, nick: string) {
-  return `${networkId}::${target}::${nick.toLowerCase()}`;
+function clearTypingTimer(bufKey: string, nick: string) {
+  const timers = typingTimers.get(bufKey);
+  const id = timers?.get(nick.toLowerCase());
+  if (id === undefined) return;
+  clearTimeout(id);
+  timers!.delete(nick.toLowerCase());
+  if (!timers!.size) typingTimers.delete(bufKey);
 }
 
-function clearTypingTimer(networkId: number | string | null, target: string, nick: string) {
-  const k = typingKey(networkId, target, nick);
-  const id = typingTimers.get(k);
-  if (id) {
-    clearTimeout(id);
-    typingTimers.delete(k);
-  }
+function clearTypingTimers(bufKey: string) {
+  for (const id of typingTimers.get(bufKey)?.values() ?? []) clearTimeout(id);
+  typingTimers.delete(bufKey);
 }
 
 export interface BufferMember {
@@ -179,7 +224,10 @@ function deriveKind(networkId: number | null, target: string): BufferKind {
 }
 
 export interface Buffer {
-  // The server's stable buffer id. Undefined until the first id-carrying frame; a rename keeps it.
+  // The key it is stored under: the server's buffer id as a string (see keyOfId), or a virtual
+  // buffer's sentinel.
+  key: string;
+  // The server's buffer id. Undefined only for a virtual buffer that has not heard its own yet.
   id?: number;
   // null is app-scoped (the system buffer).
   networkId: number | null;
@@ -277,12 +325,11 @@ export interface ChannelMetadataEntry {
   avatarUrl?: string | null;
 }
 
-// A message from `nick` ends their typing indicator. Keyed by the buffer's target, as setTyping
-// armed the timer, not the event's casing (#327).
+// A message from `nick` ends their typing indicator.
 function clearSpeakerTyping(buf: Buffer, nick: string | undefined): void {
   const speakerKey = nick?.toLowerCase();
   if (!speakerKey || !buf.typing[speakerKey]) return;
-  clearTypingTimer(buf.networkId, buf.target, nick!);
+  clearTypingTimer(buf.key, nick!);
   delete buf.typing[speakerKey];
 }
 
@@ -328,7 +375,7 @@ function oldestHeldId(messages: BufferMessage[]): number | null {
 // What the list on screen says about dropping rows to add this many.
 function readerPlaceFor(buf: Buffer, adding: number): ReturnType<typeof readerPlace> {
   const over = buf.messages.length + adding - MAX_PER_BUFFER;
-  return readerPlace(bufferKey(buf.networkId, buf.target), over);
+  return readerPlace(buf.key, over);
 }
 
 // How many of the oldest rows to drop to add this many.
@@ -349,9 +396,10 @@ export function ignoresClear(buf: { detached?: boolean; pagedAway?: boolean }): 
   return !!buf.detached && !buf.pagedAway;
 }
 
-function makeBuffer(networkId: number | string | null, target: string): Buffer {
+function makeBuffer(networkId: number | string | null, target: string, key: string): Buffer {
   const nid = networkId == null ? null : Number(networkId);
   return {
+    key,
     networkId: nid,
     kind: deriveKind(nid, target),
     target,
@@ -422,39 +470,42 @@ export function bufferNeedsHydration(buf: Buffer): boolean {
   return (buf.messages.length === 0 || buf.unseeded) && buf.hasMoreOlder;
 }
 
+/** The buffer a frame names: by its id (CLIENT_PROTOCOL §5.2), made here if this is the first the
+ *  client hears of it. Without an id nothing is made: a name alone finds a buffer already held,
+ *  or null. */
 function ensureBuffer(
   state: { buffers: Record<string, Buffer> },
   networkId: number | string | null,
   target: string,
   bufferId?: number | null,
-): Buffer {
-  // The id is the identity, the name an attribute (CLIENT_PROTOCOL §5.2): a known bufferId
-  // wins over a disagreeing name.
-  if (typeof bufferId === 'number') {
-    const known = keyById.get(bufferId);
-    if (known && state.buffers[known]) return state.buffers[known];
+): Buffer | null {
+  if (typeof bufferId !== 'number') {
+    const k = resolveExistingKey(state.buffers, networkId, target);
+    return k ? state.buffers[k] : null;
   }
-  // A buffer open under another casing is the same buffer (#327). A new one takes the
-  // target's own casing.
-  const existing = resolveExistingKey(state.buffers, networkId, target);
-  if (existing) {
-    recordBufferId(state.buffers[existing], existing, bufferId);
-    return state.buffers[existing];
+  // The id is the identity, the name an attribute: a known id wins over a disagreeing name.
+  const known = bufferOfId(state.buffers, bufferId);
+  if (known) return known;
+  if (networkId == null) {
+    // App-scoped buffers are made at start; this is one learning its id.
+    const virtual = state.buffers[target];
+    if (virtual) virtual.id = bufferId;
+    return virtual ?? null;
   }
-  const k = bufferKey(networkId, target);
-  state.buffers[k] = makeBuffer(networkId, target);
-  recordBufferId(state.buffers[k], k, bufferId);
+  // The server holds one buffer per name. One held here under this name with another id is a
+  // row since replaced (closed and reopened, or merged, while this client was away).
+  const stale = resolveExistingKey(state.buffers, networkId, target);
+  const k = keyOfId(bufferId);
+  state.buffers[k] = makeBuffer(networkId, target, k);
+  state.buffers[k].id = bufferId;
+  if (stale) {
+    const networks = useNetworksStore();
+    const wasActive = networks.activeKey === stale;
+    clearTypingTimers(stale);
+    delete state.buffers[stale];
+    if (wasActive) networks.setActive(k);
+  }
   return state.buffers[k];
-}
-
-/** The server never reassigns an id: a different id on the same key means the
- *  entry was re-minted server-side, so adopt it and drop the stale index entry. */
-function recordBufferId(buf: Buffer, key: string, bufferId?: number | null): void {
-  if (typeof bufferId !== 'number') return;
-  if (buf.id === bufferId && keyById.get(bufferId) === key) return;
-  if (buf.id !== undefined && buf.id !== bufferId) keyById.delete(buf.id);
-  buf.id = bufferId;
-  keyById.set(bufferId, key);
 }
 
 // The newest stored row's id; 0 when none. The tail can be a status line with
@@ -470,17 +521,12 @@ export function newestHeldId(messages: readonly { id?: number | null }[]): numbe
 export const useBuffersStore = defineStore('buffers', {
   state: () => ({
     // The system buffer (#355) is app-scoped (no network) and always present.
-    buffers: { [SYSTEM_KEY]: makeBuffer(null, SYSTEM_KEY) } as Record<string, Buffer>,
+    buffers: { [SYSTEM_KEY]: makeBuffer(null, SYSTEM_KEY, SYSTEM_KEY) } as Record<string, Buffer>,
   }),
   getters: {
     list: (state) => Object.values(state.buffers),
     byKey: (state) => (k: string) => state.buffers[k] || null,
-    // Reactive counterpart to bufferKeyForId, whose keyById Map is invisible to
-    // Vue. O(buffers) per call: for route resolution (#744), not frame application.
-    byId: (state) => (id: number) => {
-      for (const b of Object.values(state.buffers)) if (b.id === id) return b;
-      return null;
-    },
+    byId: (state) => (id: number) => bufferOfId(state.buffers, id),
     // Sum of every buffer's server-owned `highlighted` count; the active buffer
     // reads 0 while someone is at this client. Drives the PWA app-icon badge (#451).
     totalHighlights: (state) =>
@@ -579,8 +625,9 @@ export const useBuffersStore = defineStore('buffers', {
       },
   },
   actions: {
-    ensure(networkId: number | string, target: string, bufferId?: number | null) {
-      return ensureBuffer(this, networkId, target, bufferId);
+    // A server frame has named this buffer by its id: the one place a buffer is made.
+    ensure(networkId: number | string, target: string, bufferId: number): Buffer {
+      return ensureBuffer(this, networkId, target, bufferId)!;
     },
     pushMessage(event: BufferMessage): boolean {
       return this.pushLive(event) === 'shown';
@@ -596,6 +643,7 @@ export const useBuffersStore = defineStore('buffers', {
         event.target,
         typeof event.bufferId === 'number' ? event.bufferId : undefined,
       );
+      if (!buf) return 'none';
       if (buf.detached) {
         if (event.id != null) {
           if (event.id <= (buf.liveTailId ?? 0)) return 'replay';
@@ -641,7 +689,7 @@ export const useBuffersStore = defineStore('buffers', {
         const networks = useNetworksStore();
         // The resolved buffer's canonical key, not the event's possibly
         // differently-cased target (#327).
-        const isActive = networks.activeKey === bufferKey(buf.networkId, buf.target);
+        const isActive = networks.activeKey === buf.key;
         // Only while someone is at this client (useAttention): a line landing
         // on a hidden or idle tab was not read; resumeReading catches up.
         // Nor while the buffer awaits its backlog (#1611): the divider and
@@ -653,9 +701,7 @@ export const useBuffersStore = defineStore('buffers', {
           // this visit and the backlog has loaded; until then, no row past the
           // divider means none.
           if (buf.dividerAfterId != null) {
-            const listSays = buf.unseeded
-              ? null
-              : unreadDividerShown(bufferKey(buf.networkId, buf.target));
+            const listSays = buf.unseeded ? null : unreadDividerShown(buf.key);
             const noBoundary = listSays === null ? buf.dividerAfterId >= prevMaxId : !listSays;
             if (noBoundary) buf.dividerAfterId = event.id;
           }
@@ -686,6 +732,7 @@ export const useBuffersStore = defineStore('buffers', {
       opts: { reset?: boolean; hasMoreOlder?: boolean; bufferId?: number | null } = {},
     ) {
       const buf = ensureBuffer(this, networkId, target, opts.bufferId);
+      if (!buf) return;
       // Detached: gap-fill events would corrupt the slice's boundaries, and
       // reattach refetches anyway. Buffer-level state still applies.
       if (buf.detached) {
@@ -745,6 +792,7 @@ export const useBuffersStore = defineStore('buffers', {
       speakers: SpeakerEntry[] | undefined,
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const existing = new Set<number>();
       for (const m of buf.messages) {
         if (m.id != null) existing.add(m.id);
@@ -769,7 +817,7 @@ export const useBuffersStore = defineStore('buffers', {
     // line would cut it from the old end, under the reader. The list names the
     // row to keep through; newer rows go and the downward pager refetches them.
     releaseNewest(networkId: number | string | null, target: string, keepThroughId: number) {
-      const buf = this.buffers[bufferKey(networkId, target)];
+      const buf = this.findByTarget(networkId, target);
       if (!buf || !canPageNewer(buf) || buf.messages.length <= MAX_PER_BUFFER) return;
       const at = buf.messages.findIndex((m) => m.id === keepThroughId);
       if (at < 0) return;
@@ -785,7 +833,7 @@ export const useBuffersStore = defineStore('buffers', {
     // The same for a newer page: the oldest rows go, up to the one the list
     // says has to stay.
     releaseOldest(networkId: number | string | null, target: string, keepFromId: number) {
-      const buf = this.buffers[bufferKey(networkId, target)];
+      const buf = this.findByTarget(networkId, target);
       // At the live tail the ring does this (pushLive).
       if (!buf?.detached) return;
       const at = buf.messages.findIndex((m) => m.id === keepFromId);
@@ -806,6 +854,7 @@ export const useBuffersStore = defineStore('buffers', {
       speakers: SpeakerEntry[] | undefined,
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const existing = new Set<number>();
       for (const m of buf.messages) {
         if (m.id != null) existing.add(m.id);
@@ -825,6 +874,7 @@ export const useBuffersStore = defineStore('buffers', {
     // loaded but hidden by the /clear marker, which a detached list ignores.
     detachForJump(networkId: number | string, target: string) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.pagedAway = false;
       buf.returnOwed = false;
       if (buf.detached) return;
@@ -842,6 +892,7 @@ export const useBuffersStore = defineStore('buffers', {
       { halfLimit = 100, nearest = false } = {},
     ): number | null {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return null;
       const token = nextHistoryToken();
       const wasDetached = buf.detached;
       const wasPagedAway = buf.pagedAway;
@@ -892,6 +943,7 @@ export const useBuffersStore = defineStore('buffers', {
     // A mismatched token means a fresher request superseded this one.
     applyAroundSlice(networkId: number | string, target: string, payload: any) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       if (payload.token !== buf.pendingHistoryToken) return;
       const filtered = (payload.events || []).filter(
         (e: BufferMessage) => e.type !== 'away' && e.type !== 'back',
@@ -942,6 +994,7 @@ export const useBuffersStore = defineStore('buffers', {
     // pendingRefetch armed after a failed send.
     reattachToLive(networkId: number | string, target: string, limit = 200): boolean {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return false;
       // No detached guard: activate() also calls this to refetch the live tail
       // after a switch-away wiped a detached slice.
       if (buf.loadingHistory) return false;
@@ -999,13 +1052,7 @@ export const useBuffersStore = defineStore('buffers', {
     // deliberate user intent only; hydration goes through ensureHydrated.
     // pendingOpens stops another device's open from stealing this tab's focus.
     openBuffer(networkId: number | string, target: string): boolean {
-      const key = joinKey(networkId, target);
-      const existing = pendingOpens.get(key);
-      if (existing) clearTimeout(existing);
-      pendingOpens.set(
-        key,
-        setTimeout(() => pendingOpens.delete(key), PENDING_OPEN_TIMEOUT),
-      );
+      const key = awaitOpen(networkId, target);
       const sent = socketSend({
         type: 'open-buffer',
         networkId,
@@ -1022,19 +1069,28 @@ export const useBuffersStore = defineStore('buffers', {
       }
       return sent;
     },
-    // A DM the server doesn't have yet goes through openBuffer, so even an empty
-    // DM is a real row that Pin and Add to Friends can act on (#1182). `#chan`
-    // is not a DM (open-buffer would JOIN it), nor is `=bob`, a DCC chat.
+    // A DM this client holds is focused. One it does not is the server's to
+    // make (openBuffer): its reply brings the buffer and the focus, so even an
+    // empty DM is a real row that Pin and Add to Friends can act on (#1182).
+    // `#chan` is not a DM (open-buffer would JOIN it), nor is `=bob`, a DCC
+    // chat: those arrive with a join or a first line, and are focused then.
     openDm(networkId: number | string, nick: string): void {
-      if (
-        !isChannelTarget(nick) &&
-        !isDccChatTarget(nick) &&
-        idFor(networkId, nick) === undefined &&
-        this.openBuffer(networkId, nick)
-      ) {
+      if (this.activate(networkId, nick)) return;
+      // open-buffer would JOIN a channel.
+      if (isChannelTarget(nick)) {
+        useToastsStore().push({ kind: 'info', title: 'Buffer is closed', body: '', ttlMs: 4000 });
         return;
       }
-      this.activate(networkId, nick);
+      // A DCC chat's buffer comes with the session's first line, and the ask
+      // makes none; it reopens one that was closed, which that line does not.
+      if (this.openBuffer(networkId, nick)) return;
+      useToastsStore().push({
+        kind: 'warn',
+        title: 'Not connected',
+        body: `Can't open ${nick} while disconnected.`,
+        networkId: typeof networkId === 'string' ? Number(networkId) : networkId,
+        ttlMs: 5000,
+      });
     },
     // Whether this tab asked for `target` to be opened. Consumes the record, so
     // the reply focuses exactly once.
@@ -1048,6 +1104,7 @@ export const useBuffersStore = defineStore('buffers', {
     },
     applyLatestReplace(networkId: number | string, target: string, payload: any) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       if (payload.token !== buf.pendingHistoryToken) return;
       const filtered = (payload.events || []).filter(
         (e: BufferMessage) => e.type !== 'away' && e.type !== 'back',
@@ -1078,7 +1135,7 @@ export const useBuffersStore = defineStore('buffers', {
       // Mark read up to the new tail, as activate() does. Not with nobody at
       // this client (a reconnect on an unattended tab refetches the tail), nor
       // for a buffer left before its reply landed.
-      const stillIn = useNetworksStore().activeKey === bufferKey(buf.networkId, buf.target);
+      const stillIn = useNetworksStore().activeKey === buf.key;
       const lastId = newestHeldId(buf.messages);
       if (lastId > buf.lastReadId && stillIn && isAttended()) {
         buf.lastReadId = lastId;
@@ -1098,7 +1155,7 @@ export const useBuffersStore = defineStore('buffers', {
       target: string,
       { wipeMessages = false } = {},
     ) {
-      const buf = this.buffers[bufferKey(networkId, target)];
+      const buf = this.findByTarget(networkId, target);
       if (!buf || !buf.detached) return;
       if (wipeMessages) buf.heldLocal = localRows(buf);
       buf.detached = false;
@@ -1123,6 +1180,7 @@ export const useBuffersStore = defineStore('buffers', {
     },
     setLoadingHistory(networkId: number | string | null, target: string, loading: boolean) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.loadingHistory = loading;
     },
     // `provisional`: the server says this frame is not the list (`membersPending`,
@@ -1135,6 +1193,7 @@ export const useBuffersStore = defineStore('buffers', {
       opts: { provisional?: boolean } = {},
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       if (opts.provisional) {
         if (buf.membersKnown === 'full') return;
         if (buf.membersKnown === 'partial' && members.length === 0) return;
@@ -1178,6 +1237,7 @@ export const useBuffersStore = defineStore('buffers', {
       meta?: { setBy?: string | null; setAt?: string | null },
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.topic = topic;
       if (meta) {
         buf.topicSetBy = meta.setBy ?? null;
@@ -1191,6 +1251,7 @@ export const useBuffersStore = defineStore('buffers', {
       extra?: { modeParams?: Record<string, string> | null; createdAt?: string | null },
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.modes = modes || '';
       if (extra) {
         buf.modeParams = extra.modeParams ?? {};
@@ -1203,14 +1264,17 @@ export const useBuffersStore = defineStore('buffers', {
       values: ChannelMetadataEntry | null | undefined,
     ) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.metadata = values ?? {};
     },
     removeMember(networkId: number | string, target: string, nick: string) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       buf.members = buf.members.filter((m) => (m.nick || m) !== nick);
     },
     addMember(networkId: number | string, target: string, nick: string) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const existing = buf.members.find((m) => (m.nick || m) === nick);
       if (!existing) buf.members.push({ nick, modes: [], away: false });
     },
@@ -1240,6 +1304,7 @@ export const useBuffersStore = defineStore('buffers', {
     },
     renameMember(networkId: number | string, target: string, oldNick: string, newNick: string) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       for (const m of buf.members) {
         if ((m.nick || m) === oldNick) {
           if (typeof m === 'object') m.nick = newNick;
@@ -1266,6 +1331,7 @@ export const useBuffersStore = defineStore('buffers', {
     recordSpeaker(networkId: number | string, target: string, nick: string, time: number) {
       if (!nick || !time) return;
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const lc = nick.toLowerCase();
       const existing = buf.speakers[lc];
       if (existing && existing.lastTime >= time) return;
@@ -1275,6 +1341,7 @@ export const useBuffersStore = defineStore('buffers', {
     seedSpeakers(networkId: number | string, target: string, list: SpeakerEntry[]) {
       if (!Array.isArray(list)) return;
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const next: Record<string, SpeakerEntry> = {};
       for (const s of list) {
         if (!s?.nick || !s?.lastTime) continue;
@@ -1288,62 +1355,28 @@ export const useBuffersStore = defineStore('buffers', {
     drop(networkId: number | string, target: string) {
       // Case-insensitive (#327): the server doesn't canonicalize DM casing.
       const bufKey = resolveExistingKey(this.buffers, networkId, target);
-      if (!bufKey) return;
-      const buf = this.buffers[bufKey];
-      // Typing timers are keyed by the canonical target (setTyping uses
-      // buf.target), not the close event's casing.
-      const prefix = `${buf.networkId}::${buf.target}::`;
-      for (const [k, id] of typingTimers) {
-        if (k.startsWith(prefix)) {
-          clearTimeout(id);
-          typingTimers.delete(k);
-        }
-      }
-      if (buf.id !== undefined) keyById.delete(buf.id);
-      delete this.buffers[bufKey];
+      if (bufKey) this.dropBuffer(bufKey);
     },
-    // Lifecycle hooks (lib/bufferLifecycle.ts). This store must be swept first:
-    // the others may resolve through it.
-    dropBuffer(networkId: number | string | null, target: string) {
-      if (networkId == null) return; // the system buffer is permanent
-      this.drop(networkId, target);
+    // Lifecycle hook (lib/bufferLifecycle.ts).
+    dropBuffer(key: string) {
+      const buf = this.buffers[key];
+      // The system buffer is permanent.
+      if (!buf || buf.networkId == null) return;
+      clearTypingTimers(key);
+      delete this.buffers[key];
     },
-    // Keeps the same Buffer object, so the id survives. If the destination
-    // already exists (a merge whose frames raced), it wins and the source is
-    // dropped, mirroring the server's source-survives merge.
-    rekeyBuffer(networkId: number | string | null, from: string, to: string) {
-      if (networkId == null) return;
-      const fromKey = resolveExistingKey(this.buffers, networkId, from);
-      if (!fromKey) return;
-      const toKey = bufferKey(networkId, to);
-      if (fromKey === toKey) return;
-      if (this.buffers[toKey]) {
-        this.drop(networkId, from);
-        return;
-      }
-      const buf = this.buffers[fromKey];
-      // Typing timer keys embed the canonical target.
-      const oldPrefix = `${buf.networkId}::${buf.target}::`;
-      const newPrefix = `${buf.networkId}::${to}::`;
-      const moved: Array<[string, ReturnType<typeof setTimeout>]> = [];
-      for (const [k, id] of typingTimers) {
-        if (k.startsWith(oldPrefix)) moved.push([k, id]);
-      }
-      for (const [k, id] of moved) {
-        typingTimers.delete(k);
-        typingTimers.set(newPrefix + k.slice(oldPrefix.length), id);
-      }
+    // The same buffer under a new name: its handle, id and everything keyed by
+    // either stay as they are.
+    rename(key: string, to: string) {
+      const buf = this.buffers[key];
+      if (!buf || buf.networkId == null) return;
       buf.target = to;
       buf.kind = deriveKind(buf.networkId, to);
-      this.buffers[toKey] = buf;
-      delete this.buffers[fromKey];
-      if (buf.id !== undefined) keyById.set(buf.id, toKey);
     },
     // The module-level timer Maps are not Pinia state, so $reset leaves them.
     resetTimers() {
-      keyById.clear();
-      for (const id of typingTimers.values()) clearTimeout(id);
-      typingTimers.clear();
+      keyByName.clear();
+      for (const k of typingTimers.keys()) clearTypingTimers(k);
       for (const id of pendingJoins.values()) clearTimeout(id);
       pendingJoins.clear();
       // Logout skips the socket-close path that clears this (resetSocket aborts
@@ -1433,7 +1466,7 @@ export const useBuffersStore = defineStore('buffers', {
       const networks = useNetworksStore();
       // The resolved buffer's canonical key, not the broadcast's casing. Active
       // also requires someone at this client: otherwise its lines go unread.
-      const isActive = networks.activeKey === bufferKey(buf.networkId, buf.target) && isAttended();
+      const isActive = networks.activeKey === buf.key && isAttended();
       // A broadcast can carry a non-zero unread for the active buffer when an
       // IRC event lands before the mark-read echo.
       buf.unread = isActive ? 0 : Number(payload?.unread) || 0;
@@ -1467,6 +1500,7 @@ export const useBuffersStore = defineStore('buffers', {
     // fields and must not blank them.
     applyClearedState(networkId: number | string, target: string, payload: any) {
       const buf = ensureBuffer(this, networkId, target);
+      if (!buf) return;
       const wasCleared = buf.clearedBeforeId > 0;
       this.moveClearMarker(buf, payload);
       // Unclear resets to the latest chat: rows hidden in memory during the
@@ -1562,13 +1596,15 @@ export const useBuffersStore = defineStore('buffers', {
     },
     // Marks the entered buffer read on focus-in, not on leaving the previous
     // one, so a tab close or lost socket still leaves it read.
-    activate(networkId: number | string | null, target: string) {
+    // False for a name no buffer is held for: one is never made here (see
+    // ensureBuffer). activateWhenHere waits for one the server is about to announce.
+    activate(networkId: number | string | null, target: string): boolean {
       const networks = useNetworksStore();
-      // Resolve to the open buffer's casing first (#327): the raw casing would
-      // fork a duplicate and point activeKey at a key no buffer is stored under.
-      const existing = this.findByTarget(networkId, target);
-      const canonTarget = existing ? existing.target : target;
-      const newKey = bufferKey(networkId, canonTarget);
+      // The buffer the name means (#327), in its own casing.
+      const buf = this.findByTarget(networkId, target);
+      if (!buf) return false;
+      const canonTarget = buf.target;
+      const newKey = buf.key;
       const prevKey = networks.activeKey;
       // A newer navigation wins over an open still waiting for its reply
       // (/query bob, then a click elsewhere), which would pull focus back.
@@ -1577,8 +1613,7 @@ export const useBuffersStore = defineStore('buffers', {
         pendingOpens.clear();
       }
       if (prevKey && prevKey !== newKey) this.dropVisitState(prevKey);
-      networks.setActive(networkId, canonTarget);
-      const buf = ensureBuffer(this, networkId, canonTarget);
+      networks.setActive(newKey);
       // Snapshot the divider from lastReadId before it advances below; it stays
       // pinned for the visit.
       if (buf.dividerAfterId == null) {
@@ -1623,6 +1658,14 @@ export const useBuffersStore = defineStore('buffers', {
       ) {
         socketSend({ type: 'probe-presence', networkId, nick: canonTarget });
       }
+      return true;
+    },
+    // Focus a buffer the server is about to tell this client of (a DCC chat's
+    // first notice, the echo of a `/msg` to someone new): now if it is here,
+    // else when its first frame lands (claimPendingOpen).
+    activateWhenHere(networkId: number | string, target: string): void {
+      if (this.activate(networkId, target)) return;
+      awaitOpen(networkId, target);
     },
     setTyping(
       networkId: number | string,
@@ -1635,12 +1678,10 @@ export const useBuffersStore = defineStore('buffers', {
       // Existing buffers only: a typing tag (TAGMSG +typing) must never
       // materialize a DM buffer (#292). Matched case-insensitively (#289).
       const buf = this.findByTarget(networkId, target);
-      // Timers are keyed by the resolved buffer's target so set, clear and
-      // expiry agree.
-      const tkTarget = buf ? buf.target : target;
-      // Before the early return: the buffer may have closed with a timer pending.
-      clearTypingTimer(networkId, tkTarget, nick);
+      // A closed buffer's timers went with it (dropBuffer).
       if (!buf) return;
+      const bufKey = buf.key;
+      clearTypingTimer(bufKey, nick);
 
       // Lowercased key, so case-variant tags from one peer share an entry; the
       // display nick is in the value.
@@ -1655,13 +1696,15 @@ export const useBuffersStore = defineStore('buffers', {
       buf.typing[canon] = { nick, state, expiresAt: Date.now() + duration, userhost };
 
       const timer = setTimeout(() => {
-        const b = this.buffers[bufferKey(networkId, tkTarget)];
+        const b = this.buffers[bufKey];
         if (b && b.typing[canon]) {
           delete b.typing[canon];
         }
-        typingTimers.delete(typingKey(networkId, tkTarget, nick));
+        clearTypingTimer(bufKey, nick);
       }, duration);
-      typingTimers.set(typingKey(networkId, tkTarget, nick), timer);
+      let timers = typingTimers.get(bufKey);
+      if (!timers) typingTimers.set(bufKey, (timers = new Map()));
+      timers.set(canon, timer);
     },
   },
 });

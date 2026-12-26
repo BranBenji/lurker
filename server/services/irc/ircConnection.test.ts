@@ -4864,6 +4864,32 @@ describe('channel control state (#727)', () => {
   const snapChannel = (conn: IrcConnection, name: string) =>
     conn.snapshot().channels.find((c) => c.name === name)!;
 
+  // The row keeps the spelling it was made with; the id names it either way.
+  it('names a joined channel by its buffer id, whatever the row is spelled', async () => {
+    const { ensureExists } = await import('../../db/buffers.js');
+    const { conn } = makeConn('cc-snap-id');
+    const row = ensureExists(conn.network.user_id, conn.network.id, '#Chan').record;
+    conn.upsertChannel('#chan');
+    conn.upsertChannel('#rowless');
+    expect(snapChannel(conn, '#chan').bufferId).toBe(row.id);
+    // A channel the socket is in always has a row to be named by: one that was
+    // lost is written again, as the join echo writes it.
+    const { getBuffer } = await import('../../db/buffers.js');
+    const made = getBuffer(conn.network.user_id, conn.network.id, '#rowless')!;
+    expect(snapChannel(conn, '#rowless').bufferId).toBe(made.id);
+    expect(made.autojoin).toBe(true);
+  });
+
+  it('channel-joined names the buffer by id, under the ircd’s spelling of it', async () => {
+    const { ensureExists } = await import('../../db/buffers.js');
+    const { conn, frames } = makeConn('cc-joined-id');
+    const row = ensureExists(conn.network.user_id, conn.network.id, '#Chan').record;
+    conn.client.emit('join', { channel: '#chan', nick: 'me' });
+    const joined = last(frames, 'channel-joined')!;
+    expect(joined.target).toBe('#chan');
+    expect(joined.bufferId).toBe(row.id);
+  });
+
   it('324 replaces the modes and their params, and never carries the key', () => {
     const { conn, frames } = makeConn('cc-324');
     conn.upsertChannel('#chan');

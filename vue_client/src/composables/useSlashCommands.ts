@@ -60,7 +60,7 @@ import {
 } from '../utils/settingsRegistry.js';
 import type { SettingOption } from '../../../shared/settingsRegistry.js';
 import { useConfigStore } from '../stores/config.js';
-import { bufferKey, ignoresClear, useBuffersStore, type BufferMessage } from '../stores/buffers.js';
+import { ignoresClear, useBuffersStore, type BufferMessage } from '../stores/buffers.js';
 import { orderByTime } from '../lib/messageOrder.js';
 import { useReactionsStore } from '../stores/reactions.js';
 import { useRedactionsStore } from '../stores/redactions.js';
@@ -214,7 +214,7 @@ export function useSlashCommands(host: SlashCommandHost) {
     } else if (scope === 'network') {
       request = { scope, networkId };
     } else {
-      const buf = buffers.byKey(bufferKey(networkId, target)) as { id?: number } | null;
+      const buf = buffers.findByTarget(networkId, target) as { id?: number } | null;
       if (buf?.id == null) {
         say('export: nothing to export in this buffer');
         return;
@@ -787,8 +787,8 @@ export function useSlashCommands(host: SlashCommandHost) {
       if (cmd.kind === 'chat') {
         try {
           await dcc.openChat(networkId, cmd.nick, cmd.passive, cmd.secure);
-          // The `=nick` buffer may not exist locally until the server's first notice.
-          buffers.activate(networkId, `=${cmd.nick}`);
+          // The `=nick` buffer comes with the server's first notice.
+          buffers.openDm(networkId, `=${cmd.nick}`);
         } catch (e: any) {
           localInfo(networkId, target, `/dcc chat: ${e?.message || 'failed'}`);
         }
@@ -1706,7 +1706,7 @@ export function useSlashCommands(host: SlashCommandHost) {
     verb: 'setkey' | 'delkey' | 'showkey' | 'keyx',
   ): boolean {
     // FiSH (#1607). The server holds the keys and answers in this buffer.
-    const here = networkId ? buffers.byKey(bufferKey(networkId, target)) : null;
+    const here = networkId ? buffers.findByTarget(networkId, target) : null;
     // History never keeps the key, even for an alias or a key about to be refused.
     if (verb === 'setkey') host.setHistoryKeeps(withoutFishKey(`/setkey ${argLine}`));
     const parsed = parseFishCommand(
@@ -1808,9 +1808,10 @@ export function useSlashCommands(host: SlashCommandHost) {
         })
       )
         return false;
-      buffers.activate(networkId, channel ?? who);
+      // A line to someone new: its buffer comes with the echo.
+      buffers.activateWhenHere(networkId, channel ?? who);
     } else if (channel) {
-      buffers.activate(networkId, channel);
+      buffers.activateWhenHere(networkId, channel);
     } else {
       buffers.openDm(networkId, who);
     }
@@ -1888,7 +1889,7 @@ export function useSlashCommands(host: SlashCommandHost) {
 
   function cmdMerge(networkId: number, target: string, argLine: string): boolean {
     // Opens the form, which is the confirm; nothing merges from here (#1007).
-    const buf = networkId ? buffers.byKey(bufferKey(networkId, target)) : null;
+    const buf = networkId ? buffers.findByTarget(networkId, target) : null;
     useMergeBuffersStore().openPrompt({
       networkId,
       intoId: buf && isMergeable(buf) ? buf.id : null,

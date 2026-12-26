@@ -5,7 +5,7 @@ import { getActivePinia } from 'pinia';
 import type { Ref } from 'vue';
 import { ref, onMounted, watch, effectScope } from 'vue';
 import { useNetworksStore } from '../stores/networks.js';
-import { useBuffersStore, resetNamesAsked } from '../stores/buffers.js';
+import { useBuffersStore, resetNamesAsked, type Buffer } from '../stores/buffers.js';
 import { useAuthStore } from '../stores/auth.js';
 import type { AccountRestrictions } from '../../../shared/accountRestrictions.js';
 import { useSettingsStore } from '../stores/settings.js';
@@ -20,6 +20,7 @@ import { useHighlightRulesStore } from '../stores/highlightRules.js';
 import { useAliasesStore } from '../stores/aliases.js';
 import { useInputHistoryStore } from '../stores/inputHistory.js';
 import { bufferClosed, applyBufferRenamed } from '../lib/bufferLifecycle.js';
+import { sameName } from '../utils/foldName.js';
 import { useDraftStore, pendingReplyFrom } from '../stores/drafts.js';
 import { useChanlistStore } from '../stores/chanlist.js';
 import { usePinsStore } from '../stores/pins.js';
@@ -464,7 +465,9 @@ function applyEvent(event: any): boolean {
       );
       break;
     case 'channel-joined':
-      buffers.ensure(event.networkId, event.target);
+      // The id rides the frame, so the buffer never waits for its first line
+      // to learn it: server-owned state is keyed by it.
+      buffers.ensure(event.networkId, event.target, event.bufferId);
       buffers.setJoined(event.networkId, event.target, true);
       // A pending join waits for this confirmation before focusing the buffer
       // (#260). No-op for joins that weren't pending (e.g. reconnect rejoins).
@@ -555,7 +558,7 @@ function applyEvent(event: any): boolean {
                 // in the clear.
                 void useDccStore()
                   .openChat(networkId, from, false, !!event.secure)
-                  .then(() => buffers.activate(networkId, `=${from}`))
+                  .then(() => buffers.openDm(networkId, `=${from}`))
                   .catch(() => {});
               },
             },
@@ -816,6 +819,8 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
     });
   for (const net of snapshot) {
     for (const ch of net.channels) {
+      // The channel's id, ahead of the backlog frame that also carries it.
+      buffers.ensure(net.networkId, ch.name, ch.bufferId);
       // Tolerates the legacy plain-string member shape.
       const normalized = ch.members.map((m: any) =>
         typeof m === 'string'
@@ -869,7 +874,50 @@ function seedInputHistory(payload: any): void {
         pendingReplyFrom(r, payload.networkId, payload.target),
       )
     : undefined;
-  useInputHistoryStore().seed(payload.networkId, payload.target, payload.inputHistory, replies);
+  useInputHistoryStore().seed(payload.bufferId, payload.inputHistory, replies);
+}
+
+// Events that say a target is not a buffer the client should make: a peer
+// typing where no conversation is open (#292), and a part.
+const NOT_AN_ANNOUNCEMENT = new Set(['typing', 'channel-parted']);
+
+function announcesBuffer(payload: any): boolean {
+  if (payload.kind === 'irc') return !NOT_AN_ANNOUNCEMENT.has(payload.type);
+  return payload.kind === 'backlog' || payload.kind === 'buffer-opened';
+}
+
+// A frame names its buffer by id (CLIENT_PROTOCOL §5.2). The client holds a
+// buffer only because a frame said so: one it does not hold yet is made here,
+// and nowhere else, from a frame that announces an open buffer. The name the
+// handlers read is then the held buffer's own, whatever the frame spelled (the
+// server's row and the ircd spell one channel two ways, and a frame can cross
+// a rename). Returns the buffer if this frame made it.
+function resolveFrameBuffer(payload: any): Buffer | null {
+  if (typeof payload.bufferId !== 'number' || typeof payload.target !== 'string') return null;
+  const buffers = useBuffersStore();
+  const held = buffers.byId(payload.bufferId);
+  const buf =
+    held ??
+    (payload.networkId != null && announcesBuffer(payload)
+      ? buffers.ensure(payload.networkId, payload.target, payload.bufferId)
+      : null);
+  // The connect burst is the server's own list of its buffers. A name there that
+  // is not a spelling of the held one is a rename missed while disconnected. A
+  // live frame is not read so: it may have crossed a rename the other way.
+  if (
+    held?.networkId != null &&
+    payload.kind === 'backlog' &&
+    !sameName(held.networkId, held.target, payload.target)
+  ) {
+    applyBufferRenamed({
+      networkId: held.networkId,
+      from: held.target,
+      to: payload.target,
+      bufferId: payload.bufferId,
+    });
+  }
+  if (buf?.networkId != null) payload.target = buf.target;
+  return held ? null : buf;
 }
 
 function handleMessage(raw: string): void {
@@ -879,7 +927,19 @@ function handleMessage(raw: string): void {
   } catch (_) {
     return;
   }
+  const made = resolveFrameBuffer(payload);
+  dispatchFrame(payload);
+  // A buffer this tab was waiting for (activateWhenHere) takes the focus once
+  // its first frame has been applied.
+  if (made?.networkId != null) {
+    const buffers = useBuffersStore();
+    if (buffers.claimPendingOpen(made.networkId, made.target)) {
+      buffers.activate(made.networkId, made.target);
+    }
+  }
+}
 
+function dispatchFrame(payload: any): void {
   if (payload.kind === 'snapshot') {
     applySnapshot(payload.networks, payload.globalIgnores || []);
     // Learns how an export that was building when the socket dropped ended.
@@ -1067,14 +1127,13 @@ function handleMessage(raw: string): void {
     return;
   }
   if (payload.kind === 'buffer-closed') {
-    bufferClosed(payload.networkId, payload.target);
+    bufferClosed(payload.networkId, payload.target, payload.bufferId);
     return;
   }
   if (payload.kind === 'input-history-added') {
     const inputHistory = useInputHistoryStore();
     inputHistory.add(
-      payload.networkId,
-      payload.target,
+      payload.bufferId,
       payload.text,
       pendingReplyFrom(payload.reply, payload.networkId, payload.target),
     );
@@ -1094,6 +1153,7 @@ function handleMessage(raw: string): void {
       payload.body,
       'reply' in payload ? payload.reply : undefined,
       payload.rev,
+      payload.bufferId,
     );
     return;
   }
@@ -1109,7 +1169,7 @@ function handleMessage(raw: string): void {
   }
   if (payload.kind === 'pins-changed') {
     const pins = usePinsStore();
-    pins.setNetwork(payload.networkId, payload.pinned || []);
+    pins.setNetwork(payload.networkId, payload.pinnedIds);
     return;
   }
   if (payload.kind === 'networks-changed') {
@@ -1141,12 +1201,15 @@ function handleMessage(raw: string): void {
   }
   if (payload.kind === 'nicklist-collapsed-changed') {
     const nicklistCollapse = useNicklistCollapseStore();
-    nicklistCollapse.applyChange(payload.networkId, payload.target, !!payload.collapsed);
+    nicklistCollapse.applyChange(payload.bufferId, !!payload.collapsed);
     return;
   }
   if (payload.kind === 'channel-notify-changed') {
     const channelNotify = useChannelNotifyStore();
-    channelNotify.applyChange(payload.networkId, payload.target, {
+    channelNotify.applyChange({
+      bufferId: payload.bufferId,
+      networkId: payload.networkId,
+      target: payload.target,
       notifyAlways: !!payload.notifyAlways,
     });
     return;
@@ -1222,7 +1285,12 @@ function handleMessage(raw: string): void {
     const buffers = useBuffersStore();
     // Only the device that asked activates. A fan-out from another device has already
     // added the sidebar row; activating would drag this tab to that buffer.
-    if (buffers.claimPendingOpen(payload.networkId, payload.target)) {
+    // The ack for a channel still being joined names no buffer yet: the ask stays
+    // pending for the frame that makes it (handleMessage).
+    if (
+      buffers.findByTarget(payload.networkId, payload.target) &&
+      buffers.claimPendingOpen(payload.networkId, payload.target)
+    ) {
       buffers.activate(payload.networkId, payload.target);
     }
     return;

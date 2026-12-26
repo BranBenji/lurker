@@ -79,8 +79,10 @@ describe('useKeyboardShortcuts — rows the sidebar is not listing', () => {
     const networks = useNetworksStore();
     const buffers = useBuffersStore();
     networks.networks = [{ id: 1, name: 'libera' }] as never;
-    for (const target of ['#a', '#b', '#c']) {
+    for (const [i, target] of ['#a', '#b', '#c'].entries()) {
       buffers.buffers[`1::${target}`] = {
+        key: `1::${target}`,
+        id: i + 1,
         networkId: 1,
         target,
         members: [],
@@ -153,6 +155,7 @@ describe('useKeyboardShortcuts — rows the sidebar is not listing', () => {
       { id: 2, name: 'oftc' },
     ] as never;
     useBuffersStore().buffers['2::#z'] = {
+      key: '2::#z',
       networkId: 2,
       target: '#z',
       members: [],
@@ -185,7 +188,7 @@ describe('useKeyboardShortcuts — rows the sidebar is not listing', () => {
 
     (useBuffersStore().buffers['1::#b'] as { highlighted: number }).highlighted = 0;
     // Pinned, it sorts above #a, so it is one step up.
-    usePinsStore().byNetwork = { 1: ['#b'] } as never;
+    usePinsStore().byNetwork = { 1: [2] };
     press({ key: 'ArrowUp', code: 'ArrowUp', altKey: true });
     expect(activated).toEqual(['1::#b', '1::#b']);
   });

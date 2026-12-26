@@ -59,7 +59,7 @@ import {
 } from '../../db/buffers.js';
 import { unfavoriteBuffer, isFavoriteDmPeer } from '../../db/favoriteBuffers.js';
 import { uncategorizeBuffer } from '../../db/categories.js';
-import { resolveBufferIdByNetwork } from '../../db/bufferResolve.js';
+import { joinedChannelBufferId, resolveBufferIdByNetwork } from '../../db/bufferResolve.js';
 import { REDACTION_CAP } from '../../../shared/redaction.js';
 import { addReaction, findReactionParent, removeReaction } from '../../db/reactions.js';
 import { isValidReactionValue } from '../../../shared/reactions.js';
@@ -877,6 +877,11 @@ export class IrcConnection {
     };
     // Internal to this connection; `replay` itself rides the frame (CLIENT_PROTOCOL.md).
     delete enriched.replayAsked;
+    // The materialization signal names its buffer by id (CLIENT_PROTOCOL §5.2):
+    // a client keys per-buffer state by it from the first frame.
+    if (event.type === 'channel-joined') {
+      enriched.bufferId = resolveBufferIdByNetwork(this.network.id, event.target as string);
+    }
 
     if (this.shouldPersist(event)) {
       // IRCv3 reply (#993): a reply to an own line is a highlight, so the
@@ -7679,6 +7684,8 @@ export class IrcConnection {
         : null,
       channels: Array.from(this.channels.values()).map((ch) => ({
         name: ch.name,
+        // Null for a joined channel whose row was lost (CLIENT_PROTOCOL §5.2).
+        bufferId: joinedChannelBufferId(this.network.user_id, this.network.id, ch.name) ?? null,
         topic: ch.topic,
         topicSetBy: ch.topicSetBy ?? null,
         topicSetAt: ch.topicSetAt ?? null,

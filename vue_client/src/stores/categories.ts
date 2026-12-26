@@ -3,7 +3,7 @@
 
 import { defineStore } from 'pinia';
 import { socketSend } from '../composables/useSocket.js';
-import { idFor, useBuffersStore } from './buffers.js';
+import { bufferKeyForId, idFor, useBuffersStore } from './buffers.js';
 import { sameName } from '../utils/foldName.js';
 
 // Custom categories (#1531): named, ordered groups of buffers from any
@@ -65,17 +65,16 @@ export const useCategoriesStore = defineStore('categories', {
       return state.categories.map((c) => ({
         ...c,
         buffers: c.buffers.flatMap((e) => {
-          const buf = buffers.findByTarget(e.networkId, e.target);
+          const buf = buffers.byId(e.bufferId);
           if (!buf || buf.kind === 'server' || buf.kind === 'system') return [];
           return [buf.target === e.target ? e : { ...e, target: buf.target }];
         }),
       }));
     },
-    // Built from `sections` so the key uses the local buffer's spelling: an
-    // entry the server spells differently under the casemapping still matches.
+    // The handles of the buffers filed in a category.
     memberKeys(): Set<string> {
       return new Set(
-        this.sections.flatMap((c) => c.buffers.map((e) => `${e.networkId}::${e.target}`)),
+        this.sections.flatMap((c) => c.buffers.flatMap((e) => bufferKeyForId(e.bufferId) ?? [])),
       );
     },
   },
@@ -151,27 +150,25 @@ export const useCategoriesStore = defineStore('categories', {
       this.editor = { open: false, renameId: null, place: null };
     },
     // Lifecycle hooks (lib/bufferLifecycle.ts): these keep the mirror current
-    // until the server's echo lands.
-    dropBuffer(networkId: number | string | null, target: string) {
-      if (networkId == null) return;
+    // until the server's echo lands. An entry is its buffer's id; the name is
+    // for display.
+    closeBuffer(bufferId: number) {
       for (const c of this.categories) {
-        c.buffers = c.buffers.filter(
-          (e) => !(e.networkId === Number(networkId) && sameName(networkId, e.target, target)),
-        );
+        c.buffers = c.buffers.filter((e) => e.bufferId !== bufferId);
       }
     },
-    rekeyBuffer(networkId: number | string | null, from: string, to: string) {
-      if (networkId == null) return;
-      const on = (e: CategoryEntry, name: string) =>
-        e.networkId === Number(networkId) && sameName(networkId, e.target, name);
-      // The destination wins a collision: if another entry is filed as `to`,
-      // the source's is dropped. A case-only rename finds no other entry and
-      // is a rekey.
-      const toFiled = this.categories.some((c) => c.buffers.some((e) => on(e, to) && !on(e, from)));
+    // The survivor stays where it is filed, else takes the absorbed buffer's place.
+    absorbBuffer(absorbedId: number, survivorId: number) {
+      const filed = this.categories.some((c) => c.buffers.some((e) => e.bufferId === survivorId));
       for (const c of this.categories) {
-        c.buffers = toFiled
-          ? c.buffers.filter((e) => !on(e, from))
-          : c.buffers.map((e) => (on(e, from) ? { ...e, target: to } : e));
+        c.buffers = filed
+          ? c.buffers.filter((e) => e.bufferId !== absorbedId)
+          : c.buffers.map((e) => (e.bufferId === absorbedId ? { ...e, bufferId: survivorId } : e));
+      }
+    },
+    renameBuffer(bufferId: number, to: string) {
+      for (const c of this.categories) {
+        c.buffers = c.buffers.map((e) => (e.bufferId === bufferId ? { ...e, target: to } : e));
       }
     },
   },

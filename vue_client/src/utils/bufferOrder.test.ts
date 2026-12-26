@@ -12,15 +12,28 @@ import {
   categoryIdOfGroup,
 } from './bufferOrder.js';
 
+// Pins are held as buffer ids; the fixtures name buffers, so each name gets one.
+const bufferIds = new Map<string, number>();
+function idOf(target: string): number {
+  if (!bufferIds.has(target)) bufferIds.set(target, bufferIds.size + 1);
+  return bufferIds.get(target)!;
+}
+
 function makeBuffers(byNetwork: Record<string, string[]>, unread: Record<string, number> = {}) {
   return {
     forNetwork: (id: string | number) =>
-      (byNetwork[String(id)] || []).map((target) => ({ target })),
+      (byNetwork[String(id)] || []).map((target) => ({
+        key: `${id}::${target}`,
+        target,
+        id: idOf(target),
+      })),
+    // The fixtures spell a key out of the name, to read as what they list.
+    findByTarget: (id: string | number, target: string) => ({ key: `${id}::${target}` }),
     byKey: (key: string) => (key in unread ? { unread: unread[key] } : null),
   };
 }
 function makePins(byNetwork: Record<string, string[]>) {
-  return { forNetwork: (id: string | number) => byNetwork[String(id)] ?? null };
+  return { forNetwork: (id: string | number) => byNetwork[String(id)]?.map(idOf) ?? null };
 }
 
 // Triple colon: the `::` separator, then the `:server:<id>` target.
